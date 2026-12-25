@@ -1,0 +1,6 @@
+{
+  "name": "NuCom",
+  "description": "تطبيق متكامل لإدارة راوتر NuCom NC-WR764TGV، إعادة التشغيل، تعديل اسم وكلمة سر الواي فاي، وإدارة الأجهزة المتصلة - تطوير Mohammad Ramadan",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

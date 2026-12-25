@@ -1,0 +1,48 @@
+<resources>
+    <string name="app_name">NuCom</string>
+    <string name="app_subtitle">مدير راوتر NC-WR764TGV</string>
+    <string name="developer_credit">تطوير Mohammad Ramadan</string>
+    <string name="developer_name">Mohammad Ramadan</string>
+
+    <string name="nav_dashboard">الرئيسية</string>
+    <string name="nav_wifi">الواي فاي</string>
+    <string name="nav_devices">الأجهزة</string>
+    <string name="nav_console">صفحة الراوتر</string>
+
+    <string name="action_reboot_router">إعادة تشغيل الراوتر</string>
+    <string name="action_reboot_short">إعادة تشغيل</string>
+    <string name="action_retry">إعادة الفحص</string>
+    <string name="action_save_apply">حفظ وتطبيق على الراوتر</string>
+    <string name="action_settings">الإعدادات</string>
+    <string name="action_scan_lan">فحص الشبكة الآن</string>
+    <string name="action_cancel">إلغاء</string>
+    <string name="action_confirm">تأكيد</string>
+    <string name="action_close">إغلاق</string>
+    <string name="action_copy">نسخ</string>
+    <string name="action_share">مشاركة</string>
+
+    <string name="status_connected">متصل بالراوتر</string>
+    <string name="status_reachable_no_auth">تم الوصول — يتطلب تسجيل الدخول</string>
+    <string name="status_offline">غير متصل بالراوتر محلياً</string>
+    <string name="status_checking">جارٍ فحص الاتصال...</string>
+
+    <string name="device_info_title">معلومات الجهاز</string>
+    <string name="label_product_type">نوع المنتج (Product Type)</string>
+    <string name="label_device_id">معرّف الجهاز (Device ID)</string>
+    <string name="label_hw_version">إصدار العتاد (Hardware)</string>
+    <string name="label_sw_version">إصدار النظام (Software)</string>
+    <string name="label_mac_address">عنوان MAC</string>
+    <string name="label_uptime">مدة التشغيل (Up Time)</string>
+
+    <string name="cd_router_hero">صورة راوتر NuCom NC-WR764TGV</string>
+    <string name="cd_settings_button">فتح إعدادات الاتصال بالراوتر</string>
+    <string name="cd_refresh_button">تحديث حالة الراوتر</string>
+    <string name="cd_reboot_button">إعادة تشغيل الراوتر</string>
+    <string name="cd_toggle_password">إظهار أو إخفاء كلمة السر</string>
+    <string name="cd_generate_password">توليد كلمة سر قوية</string>
+    <string name="cd_copy_value">نسخ القيمة</string>
+    <string name="cd_web_back">الرجوع للخلف</string>
+    <string name="cd_web_forward">التقدم للأمام</string>
+    <string name="cd_web_reload">إعادة تحميل صفحة الراوتر</string>
+    <string name="cd_web_sync">قراءة بيانات الجهاز من الصفحة المفتوحة</string>
+</resources>
