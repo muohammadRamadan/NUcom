@@ -102,12 +102,14 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val current = _uiState.value
+            val wifiNetwork = diagnosticsProvider.findLocalLanNetwork()
             val snapshot = routerClient.syncRouter(
                 settings = current.settings,
                 fallbackInfo = current.routerInfo,
                 aliases = current.deviceAliases,
                 blockedMacs = current.blockedMacs,
-                localIp = diagnostics.localIp
+                localIp = diagnostics.localIp,
+                wifiNetwork = wifiNetwork
             )
 
             val updatedInfo = snapshot.routerInfo?.also { preferences.saveRouterInfo(it) }
@@ -179,11 +181,19 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(settings = updated) }
     }
 
+    fun bindWebConsoleToWifi() {
+        diagnosticsProvider.bindProcessToWifiIfAvailable()
+    }
+
+    fun unbindWebConsoleFromWifi() {
+        diagnosticsProvider.unbindProcessNetwork()
+    }
+
     fun pingGateway() {
         viewModelScope.launch {
             _uiState.update { it.copy(isPinging = true, pingResultText = null) }
             val settings = _uiState.value.settings
-            val res = routerClient.pingGateway(settings)
+            val res = routerClient.pingGateway(settings, diagnosticsProvider.findLocalLanNetwork())
             val text = res.fold(
                 onSuccess = { ms -> "الراوتر ${settings.gatewayIp} يستجيب خلال $ms ms" },
                 onFailure = { "لا توجد استجابة من ${settings.gatewayIp} — تأكد من الواي فاي" }
@@ -215,9 +225,10 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
         rebootJob?.cancel()
         rebootJob = viewModelScope.launch {
             val settings = _uiState.value.settings
+            val wifiNetwork = diagnosticsProvider.findLocalLanNetwork()
             _uiState.update { it.copy(rebootState = RebootState.Sending()) }
 
-            val result = routerClient.rebootRouter(settings)
+            val result = routerClient.rebootRouter(settings, wifiNetwork)
             if (!result.success) {
                 _uiState.update {
                     it.copy(
@@ -252,7 +263,7 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
                 delay(1000)
 
                 if (elapsed >= 6) {
-                    val alive = routerClient.pingGateway(settings).isSuccess
+                    val alive = routerClient.pingGateway(settings, diagnosticsProvider.findLocalLanNetwork()).isSuccess
                     if (!alive) {
                         sawOffline = true
                     } else if (sawOffline || elapsed >= 22) {
@@ -309,7 +320,7 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
             preferences.saveWifiConfigMeta(config)
 
             _uiState.update { it.copy(isSavingWifi = true) }
-            val result = routerClient.applyWifiSettings(state.settings, config)
+            val result = routerClient.applyWifiSettings(state.settings, config, diagnosticsProvider.findLocalLanNetwork())
             _uiState.update {
                 it.copy(
                     isSavingWifi = false,
@@ -349,6 +360,7 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
                 localIp = diagnostics.localIp,
                 aliases = state.deviceAliases,
                 blockedMacs = state.blockedMacs,
+                wifiNetwork = diagnosticsProvider.findLocalLanNetwork(),
                 onProgress = { progress ->
                     _uiState.update { it.copy(scanProgress = progress) }
                 }
@@ -415,7 +427,8 @@ class RouterViewModel(application: Application) : AndroidViewModel(application) 
             val result = routerClient.toggleMacFilterBlock(
                 settings = _uiState.value.settings,
                 macAddress = device.macAddress,
-                block = nextBlocked
+                block = nextBlocked,
+                wifiNetwork = diagnosticsProvider.findLocalLanNetwork()
             )
             _uiState.update { it.copy(statusBannerMessage = result.message) }
         }

@@ -222,7 +222,7 @@ private fun NuComAppRoot(viewModel: RouterViewModel) {
                             onGeneratePassword = viewModel::generateStrongPassword,
                             onSaveAndApply = viewModel::saveAndApplyWifi,
                             onOpenWebConsole = {
-                                viewModel.selectTab(MainTab.CONSOLE, "${uiState.settings.baseUrl}/index.html")
+                                viewModel.selectTab(MainTab.CONSOLE, "${uiState.settings.baseUrl}/")
                             },
                             modifier = contentModifier
                         )
@@ -233,16 +233,19 @@ private fun NuComAppRoot(viewModel: RouterViewModel) {
                             onRenameDevice = viewModel::renameDevice,
                             onToggleBlock = viewModel::toggleBlockDevice,
                             onOpenWebConsole = {
-                                viewModel.selectTab(MainTab.CONSOLE, "${uiState.settings.baseUrl}/index.html")
+                                viewModel.selectTab(MainTab.CONSOLE, "${uiState.settings.baseUrl}/")
                             },
                             modifier = contentModifier
                         )
 
                         MainTab.CONSOLE -> RouterWebConsoleScreen(
                             settings = uiState.settings,
+                            diagnostics = uiState.diagnostics,
                             targetUrl = uiState.webConsoleTargetUrl,
                             onTargetConsumed = viewModel::consumeWebTargetUrl,
                             onImportHtml = viewModel::importHtmlFromWebView,
+                            onBindToWifi = viewModel::bindWebConsoleToWifi,
+                            onUnbindFromWifi = viewModel::unbindWebConsoleFromWifi,
                             modifier = contentModifier
                         )
                     }
@@ -258,7 +261,7 @@ private fun NuComAppRoot(viewModel: RouterViewModel) {
         onDismiss = viewModel::dismissRebootDialog,
         onCancelWatch = viewModel::cancelRebootWatch,
         onOpenWebConsole = {
-            viewModel.selectTab(MainTab.CONSOLE, "${uiState.settings.baseUrl}/index.html")
+            viewModel.selectTab(MainTab.CONSOLE, "${uiState.settings.baseUrl}/")
         }
     )
 

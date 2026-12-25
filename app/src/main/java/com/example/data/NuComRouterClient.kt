@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.net.Network
 import com.example.model.ConnectedDevice
 import com.example.model.DeviceConnectionType
 import com.example.model.RouterActionResult
@@ -21,6 +22,7 @@ import okhttp3.Credentials
 import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.IOException
 import java.net.InetAddress
@@ -52,32 +54,49 @@ class NuComRouterClient {
         }
     }
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .cookieJar(cookieJar)
-        .connectTimeout(3500, TimeUnit.MILLISECONDS)
-        .readTimeout(4500, TimeUnit.MILLISECONDS)
-        .writeTimeout(4500, TimeUnit.MILLISECONDS)
-        .followRedirects(true)
-        .build()
+    private fun buildClient(
+        wifiNetwork: Network?,
+        connectTimeoutMs: Long,
+        readTimeoutMs: Long
+    ): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .cookieJar(cookieJar)
+            // Force HTTP/1.1 because embedded router servers (Boa/GoAhead/mini_httpd) often choke on HTTP/2
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
 
-    private val fastProbeClient: OkHttpClient = OkHttpClient.Builder()
-        .cookieJar(cookieJar)
-        .connectTimeout(1800, TimeUnit.MILLISECONDS)
-        .readTimeout(2200, TimeUnit.MILLISECONDS)
-        .followRedirects(true)
-        .build()
+        if (wifiNetwork != null) {
+            builder.socketFactory(wifiNetwork.socketFactory)
+        }
+        return builder.build()
+    }
 
-    suspend fun pingGateway(settings: RouterSettings): Result<Long> = withContext(Dispatchers.IO) {
+    suspend fun pingGateway(
+        settings: RouterSettings,
+        wifiNetwork: Network? = null
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        val client = buildClient(wifiNetwork, connectTimeoutMs = 2500, readTimeoutMs = 3000)
         val url = "${settings.baseUrl}/"
         val start = System.currentTimeMillis()
         try {
             val req = buildRequest(url, settings).build()
-            fastProbeClient.newCall(req).execute().use {
+            client.newCall(req).execute().use {
                 val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
                 Result.success(elapsed)
             }
         } catch (e: IOException) {
-            Result.failure(e)
+            // Fallback raw TCP port probe in case HTTP server resets HEAD/GET without cookies
+            val port = if (settings.useHttps) 443 else 80
+            val tcpMs = probeTcpPort(settings.gatewayIp, port, timeoutMs = 1500, wifiNetwork = wifiNetwork)
+            if (tcpMs != null) {
+                Result.success(tcpMs)
+            } else {
+                Result.failure(e)
+            }
         }
     }
 
@@ -86,34 +105,45 @@ class NuComRouterClient {
         fallbackInfo: RouterInfo,
         aliases: Map<String, String>,
         blockedMacs: Set<String>,
-        localIp: String
+        localIp: String,
+        wifiNetwork: Network? = null
     ): RouterSyncSnapshot = withContext(Dispatchers.IO) {
+        val client = buildClient(wifiNetwork, connectTimeoutMs = 4000, readTimeoutMs = 5500)
+        val fastClient = buildClient(wifiNetwork, connectTimeoutMs = 2000, readTimeoutMs = 2500)
         val baseUrl = settings.baseUrl
         val start = System.currentTimeMillis()
 
-        // 1. Check root / index reachability
-        val rootResult = runCatching {
-            val req = buildRequest("$baseUrl/index.html", settings).build()
-            client.newCall(req).execute().use { resp ->
-                Triple(resp.code, resp.body?.string().orEmpty(), resp.request.url.toString())
-            }
-        }.getOrElse {
-            runCatching {
-                val req = buildRequest("$baseUrl/", settings).build()
+        // 1. Probe root '/', '/index.htm', and '/index.html' in order (matching real Chrome navigation)
+        val entryPaths = listOf("/", "/index.htm", "/index.html")
+        var rootResult: Triple<Int, String, String>? = null
+        var lastError: Throwable? = null
+
+        for (entryPath in entryPaths) {
+            val attempt = runCatching {
+                val req = buildRequest("$baseUrl$entryPath", settings).build()
                 client.newCall(req).execute().use { resp ->
                     Triple(resp.code, resp.body?.string().orEmpty(), resp.request.url.toString())
                 }
-            }.getOrElse { err ->
-                return@withContext RouterSyncSnapshot(
-                    status = RouterConnectionStatus.Offline(
-                        reason = "تعذر الوصول إلى ${settings.gatewayIp} (${err.localizedMessage ?: "تأكد من الاتصال بنفس شبكة الواي فاي"})"
-                    ),
-                    routerInfo = null,
-                    devices = emptyList(),
-                    detectedSsid24 = null,
-                    detectedSsid5 = null
-                )
             }
+            if (attempt.isSuccess) {
+                val res = attempt.getOrThrow()
+                rootResult = res
+                if (res.first != 404 && res.second.isNotBlank()) break
+            } else {
+                lastError = attempt.exceptionOrNull()
+            }
+        }
+
+        if (rootResult == null) {
+            return@withContext RouterSyncSnapshot(
+                status = RouterConnectionStatus.Offline(
+                    reason = "تعذر الوصول إلى ${settings.gatewayIp} (${lastError?.javaClass?.simpleName ?: "انتهت المهلة"})"
+                ),
+                routerInfo = null,
+                devices = emptyList(),
+                detectedSsid24 = null,
+                detectedSsid5 = null
+            )
         }
 
         val latencyMs = (System.currentTimeMillis() - start).coerceAtLeast(1L)
@@ -121,9 +151,9 @@ class NuComRouterClient {
 
         // 2. If auth required or login page shown, attempt session login when password is provided
         if ((code == 401 || code == 403 || NuComHtmlParser.isLoginPage(body)) && settings.password.isNotBlank()) {
-            tryFormLogin(baseUrl, settings, body)
+            tryFormLogin(client, baseUrl, settings, body)
             runCatching {
-                val retryReq = buildRequest("$baseUrl/index.html", settings).build()
+                val retryReq = buildRequest(finalUrl, settings).build()
                 client.newCall(retryReq).execute().use { resp ->
                     code = resp.code
                     body = resp.body?.string().orEmpty()
@@ -145,9 +175,11 @@ class NuComRouterClient {
         // 3. Try parsing device info from main page & common NuCom / Boa / Home Gateway status endpoints
         var parsedInfo = NuComHtmlParser.parseDeviceInfo(body, fallbackInfo)
         val infoPaths = listOf(
-            "/index.html",
+            "/",
             "/index.htm",
+            "/index.html",
             "/info.html",
+            "/info.htm",
             "/status.asp",
             "/status_device.asp",
             "/status_deviceinfo.asp",
@@ -157,7 +189,7 @@ class NuComRouterClient {
         )
         if (parsedInfo == null) {
             for (path in infoPaths) {
-                val html = fetchTextOrNull("$baseUrl$path", settings) ?: continue
+                val html = fetchTextOrNull(fastClient, "$baseUrl$path", settings) ?: continue
                 val info = NuComHtmlParser.parseDeviceInfo(html, fallbackInfo)
                 if (info != null) {
                     parsedInfo = info
@@ -185,7 +217,7 @@ class NuComRouterClient {
         )
         if (devices.isEmpty()) {
             for (path in dhcpPaths) {
-                val html = fetchTextOrNull("$baseUrl$path", settings) ?: continue
+                val html = fetchTextOrNull(fastClient, "$baseUrl$path", settings) ?: continue
                 val parsed = NuComHtmlParser.parseConnectedDevices(
                     html = html,
                     aliases = aliases,
@@ -202,11 +234,11 @@ class NuComRouterClient {
 
         // 5. Try detecting current SSID names
         var ssid24: String? = NuComHtmlParser.extractSsidFromHtml(body)
-        var ssid5: String? = null
+        val ssid5: String? = null
         val wifiPaths = listOf("/wlbasic.asp", "/wireless_basic.asp", "/cgi-bin/home_wireless.asp", "/wlan_basic.asp")
         if (ssid24 == null) {
             for (path in wifiPaths) {
-                val html = fetchTextOrNull("$baseUrl$path", settings) ?: continue
+                val html = fetchTextOrNull(fastClient, "$baseUrl$path", settings) ?: continue
                 ssid24 = NuComHtmlParser.extractSsidFromHtml(html)
                 if (ssid24 != null) break
             }
@@ -227,10 +259,14 @@ class NuComRouterClient {
         )
     }
 
-    suspend fun rebootRouter(settings: RouterSettings): RouterActionResult = withContext(Dispatchers.IO) {
+    suspend fun rebootRouter(
+        settings: RouterSettings,
+        wifiNetwork: Network? = null
+    ): RouterActionResult = withContext(Dispatchers.IO) {
+        val client = buildClient(wifiNetwork, connectTimeoutMs = 3500, readTimeoutMs = 5000)
         val baseUrl = settings.baseUrl
-        // First ensure reachable
-        val reachable = pingGateway(settings).isSuccess
+
+        val reachable = pingGateway(settings, wifiNetwork).isSuccess
         if (!reachable) {
             return@withContext RouterActionResult(
                 success = false,
@@ -239,11 +275,11 @@ class NuComRouterClient {
             )
         }
 
-        // Attempt form login if password exists
-        val rootHtml = fetchTextOrNull("$baseUrl/index.html", settings)
-            ?: fetchTextOrNull("$baseUrl/", settings).orEmpty()
+        val rootHtml = fetchTextOrNull(client, "$baseUrl/", settings)
+            ?: fetchTextOrNull(client, "$baseUrl/index.htm", settings)
+            ?: fetchTextOrNull(client, "$baseUrl/index.html", settings).orEmpty()
         if (settings.password.isNotBlank() && NuComHtmlParser.isLoginPage(rootHtml)) {
-            tryFormLogin(baseUrl, settings, rootHtml)
+            tryFormLogin(client, baseUrl, settings, rootHtml)
         }
 
         val hidden = NuComHtmlParser.extractHiddenFields(rootHtml)
@@ -269,7 +305,7 @@ class NuComRouterClient {
 
                 val req = buildRequest(url, settings)
                     .post(formBuilder.build())
-                    .header("Referer", "$baseUrl/index.html")
+                    .header("Referer", "$baseUrl/")
                     .build()
 
                 client.newCall(req).execute().use { resp ->
@@ -286,8 +322,7 @@ class NuComRouterClient {
                 }
                 if (confirmedAccepted) break
             } catch (_: IOException) {
-                // If connection drops abruptly on reboot endpoint, router may already be rebooting
-                val stillAlive = pingGateway(settings).isSuccess
+                val stillAlive = pingGateway(settings, wifiNetwork).isSuccess
                 if (!stillAlive) {
                     confirmedAccepted = true
                     break
@@ -305,15 +340,17 @@ class NuComRouterClient {
                 success = false,
                 message = "يتطلب هذا الإصدار من نظام الراوتر ($baseUrl) تأكيد إعادة التشغيل مباشرة من لوحة الويب المدمجة لضمان رمز الحماية.",
                 suggestWebConsole = true,
-                suggestedUrl = "$baseUrl/index.html"
+                suggestedUrl = "$baseUrl/"
             )
         }
     }
 
     suspend fun applyWifiSettings(
         settings: RouterSettings,
-        config: WifiBandConfig
+        config: WifiBandConfig,
+        wifiNetwork: Network? = null
     ): RouterActionResult = withContext(Dispatchers.IO) {
+        val client = buildClient(wifiNetwork, connectTimeoutMs = 3500, readTimeoutMs = 5000)
         val baseUrl = settings.baseUrl
         if (config.ssid.isBlank()) {
             return@withContext RouterActionResult(success = false, message = "يرجى إدخال اسم شبكة (SSID) صحيح.")
@@ -322,7 +359,7 @@ class NuComRouterClient {
             return@withContext RouterActionResult(success = false, message = "يجب أن تتكون كلمة سر الواي فاي من 8 أحرف على الأقل.")
         }
 
-        val reachable = pingGateway(settings).isSuccess
+        val reachable = pingGateway(settings, wifiNetwork).isSuccess
         if (!reachable) {
             return@withContext RouterActionResult(
                 success = false,
@@ -330,9 +367,9 @@ class NuComRouterClient {
             )
         }
 
-        val rootHtml = fetchTextOrNull("$baseUrl/index.html", settings).orEmpty()
+        val rootHtml = fetchTextOrNull(client, "$baseUrl/", settings).orEmpty()
         if (settings.password.isNotBlank() && NuComHtmlParser.isLoginPage(rootHtml)) {
-            tryFormLogin(baseUrl, settings, rootHtml)
+            tryFormLogin(client, baseUrl, settings, rootHtml)
         }
 
         val ssidIndex = if (config.band == WifiBand.BAND_5GHZ) "1" else "0"
@@ -367,7 +404,7 @@ class NuComRouterClient {
 
                 val req = buildRequest("$baseUrl$path", settings)
                     .post(form.build())
-                    .header("Referer", "$baseUrl/index.html")
+                    .header("Referer", "$baseUrl/")
                     .build()
 
                 client.newCall(req).execute().use { resp ->
@@ -384,7 +421,6 @@ class NuComRouterClient {
                 }
                 if (applied) break
             } catch (_: IOException) {
-                // Continue probing alternative endpoints
             }
         }
 
@@ -398,7 +434,7 @@ class NuComRouterClient {
                 success = false,
                 message = "هذا الإصدار من firmware (WR764TGVSTAD00) يستخدم نموذج JS خاص لحفظ الواي فاي. افتح لوحة الراوتر المدمجة (Basic Setup ← Wireless ← Security Settings) لإتمام الحفظ فوراً.",
                 suggestWebConsole = true,
-                suggestedUrl = "$baseUrl/index.html"
+                suggestedUrl = "$baseUrl/"
             )
         }
     }
@@ -406,7 +442,8 @@ class NuComRouterClient {
     suspend fun toggleMacFilterBlock(
         settings: RouterSettings,
         macAddress: String,
-        block: Boolean
+        block: Boolean,
+        wifiNetwork: Network? = null
     ): RouterActionResult = withContext(Dispatchers.IO) {
         if (macAddress.isBlank()) {
             return@withContext RouterActionResult(
@@ -415,7 +452,7 @@ class NuComRouterClient {
             )
         }
 
-        val reachable = pingGateway(settings).isSuccess
+        val reachable = pingGateway(settings, wifiNetwork).isSuccess
         if (!reachable) {
             return@withContext RouterActionResult(
                 success = false,
@@ -424,6 +461,7 @@ class NuComRouterClient {
             )
         }
 
+        val client = buildClient(wifiNetwork, connectTimeoutMs = 3000, readTimeoutMs = 4000)
         val baseUrl = settings.baseUrl
         val endpoints = listOf("/boaform/formFilter", "/cgi-bin/macfilter.asp", "/wlactrl.asp")
         var accepted = false
@@ -438,7 +476,7 @@ class NuComRouterClient {
                     .build()
                 val req = buildRequest("$baseUrl$path", settings)
                     .post(form)
-                    .header("Referer", "$baseUrl/index.html")
+                    .header("Referer", "$baseUrl/")
                     .build()
                 client.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty().lowercase()
@@ -465,7 +503,7 @@ class NuComRouterClient {
                     "تمت إزالة علامة الحظر في التطبيق."
                 },
                 suggestWebConsole = block,
-                suggestedUrl = "$baseUrl/index.html"
+                suggestedUrl = "$baseUrl/"
             )
         }
     }
@@ -475,6 +513,7 @@ class NuComRouterClient {
         localIp: String,
         aliases: Map<String, String>,
         blockedMacs: Set<String>,
+        wifiNetwork: Network? = null,
         onProgress: (Float) -> Unit
     ): List<ConnectedDevice> = withContext(Dispatchers.IO) {
         val seedIp = when {
@@ -508,7 +547,7 @@ class NuComRouterClient {
                                 discoveredVia = "جهازك الحالي"
                             )
                         } else {
-                            val probeMs = probeHostLatencyMs(ip)
+                            val probeMs = probeHostLatencyMs(ip, wifiNetwork)
                             if (probeMs != null) {
                                 val resolvedName = runCatching {
                                     val hostName = InetAddress.getByName(ip).hostName
@@ -546,27 +585,44 @@ class NuComRouterClient {
         )
     }
 
-    private fun probeHostLatencyMs(ip: String): Long? {
+    private fun probeHostLatencyMs(ip: String, wifiNetwork: Network?): Long? {
         val start = System.currentTimeMillis()
-        // Try ICMP/echo reachability quickly
-        val reachable = runCatching { InetAddress.getByName(ip).isReachable(220) }.getOrDefault(false)
+        val reachable = runCatching {
+            val addr = wifiNetwork?.getByName(ip) ?: InetAddress.getByName(ip)
+            addr.isReachable(220)
+        }.getOrDefault(false)
         if (reachable) return (System.currentTimeMillis() - start).coerceAtLeast(1L)
 
-        // Fallback to quick TCP connect probe on common home device ports
         val ports = intArrayOf(80, 443, 53, 62078, 8080)
         for (port in ports) {
-            val connected = runCatching {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(ip, port), 130)
-                    true
-                }
-            }.getOrDefault(false)
-            if (connected) return (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            val ms = probeTcpPort(ip, port, timeoutMs = 130, wifiNetwork = wifiNetwork)
+            if (ms != null) return ms
         }
         return null
     }
 
-    private fun tryFormLogin(baseUrl: String, settings: RouterSettings, pageHtml: String) {
+    private fun probeTcpPort(
+        ip: String,
+        port: Int,
+        timeoutMs: Int,
+        wifiNetwork: Network?
+    ): Long? {
+        val start = System.currentTimeMillis()
+        return runCatching {
+            val socket = wifiNetwork?.socketFactory?.createSocket() ?: Socket()
+            socket.use {
+                it.connect(InetSocketAddress(ip, port), timeoutMs)
+                (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            }
+        }.getOrNull()
+    }
+
+    private fun tryFormLogin(
+        client: OkHttpClient,
+        baseUrl: String,
+        settings: RouterSettings,
+        pageHtml: String
+    ) {
         val hidden = NuComHtmlParser.extractHiddenFields(pageHtml)
         val loginEndpoints = listOf(
             "/boaform/admin/formLogin",
@@ -588,7 +644,7 @@ class NuComRouterClient {
 
                 val req = buildRequest("$baseUrl$path", settings)
                     .post(form.build())
-                    .header("Referer", "$baseUrl/index.html")
+                    .header("Referer", "$baseUrl/")
                     .build()
                 client.newCall(req).execute().use { /* CookieJar captures session cookie */ }
             } catch (_: IOException) {
@@ -596,10 +652,14 @@ class NuComRouterClient {
         }
     }
 
-    private fun fetchTextOrNull(url: String, settings: RouterSettings): String? {
+    private fun fetchTextOrNull(
+        client: OkHttpClient,
+        url: String,
+        settings: RouterSettings
+    ): String? {
         return try {
             val req = buildRequest(url, settings).build()
-            fastProbeClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.string() else null
             }
         } catch (_: IOException) {
@@ -610,8 +670,10 @@ class NuComRouterClient {
     private fun buildRequest(url: String, settings: RouterSettings): Request.Builder {
         val builder = Request.Builder()
             .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Android) NuComManager/1.0")
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android) NuComManager/1.0")
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Encoding", "identity")
+            .header("Connection", "close")
         if (settings.password.isNotBlank()) {
             val basic = Credentials.basic(settings.username, settings.password)
             builder.header("Authorization", basic)
