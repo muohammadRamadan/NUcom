@@ -113,8 +113,8 @@ class NuComRouterClient {
         val baseUrl = settings.baseUrl
         val start = System.currentTimeMillis()
 
-        // 1. Probe root '/', '/index.htm', and '/index.html' in order (matching real Chrome navigation)
-        val entryPaths = listOf("/", "/index.htm", "/index.html")
+        // 1. Probe NuCom NC-WR764TGV entry & login pages in order
+        val entryPaths = listOf("/", "/index.html", "/page/login/login.html", "/index.htm")
         var rootResult: Triple<Int, String, String>? = null
         var lastError: Throwable? = null
 

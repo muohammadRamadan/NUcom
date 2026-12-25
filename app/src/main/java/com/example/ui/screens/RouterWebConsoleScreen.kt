@@ -40,7 +40,9 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -87,6 +89,9 @@ private data class JsDialogState(
 fun RouterWebConsoleScreen(
     settings: RouterSettings,
     diagnostics: NetworkDiagnostics,
+    hasLocalNetworkPermission: Boolean,
+    onRequestLocalNetworkPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     targetUrl: String?,
     onTargetConsumed: () -> Unit,
     onImportHtml: (String) -> Unit,
@@ -95,9 +100,10 @@ fun RouterWebConsoleScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    // Start at root '/' just like Chrome so routers using /index.htm OR /index.html both work!
-    val homeUrl = remember(settings) { "${settings.baseUrl}/" }
-    var currentUrl by remember(homeUrl) { mutableStateOf(homeUrl) }
+    // Exact NuCom NC-WR764TGV login URL confirmed by user's browser
+    val loginUrl = remember(settings) { "${settings.baseUrl}/page/login/login.html" }
+    val rootUrl = remember(settings) { "${settings.baseUrl}/" }
+    var currentUrl by remember(loginUrl) { mutableStateOf(loginUrl) }
     var loadProgress by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
@@ -105,13 +111,12 @@ fun RouterWebConsoleScreen(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
     var jsDialog by remember { mutableStateOf<JsDialogState?>(null) }
-    var triedIndexHtm by remember(homeUrl) { mutableStateOf(false) }
+    var fallbackTried by remember(loginUrl) { mutableStateOf(false) }
 
     BackHandler(enabled = canGoBack) {
         webViewRef?.goBack()
     }
 
-    // Bind process network strictly to Wi-Fi while inside the router console so dual-SIM / mobile data never hijacks 192.168.1.1
     DisposableEffect(Unit) {
         onBindToWifi()
         onDispose {
@@ -119,16 +124,6 @@ fun RouterWebConsoleScreen(
             webViewRef?.stopLoading()
             webViewRef?.destroy()
             webViewRef = null
-        }
-    }
-
-    LaunchedEffect(targetUrl) {
-        if (!targetUrl.isNullOrBlank()) {
-            loadError = null
-            errorDetail = null
-            currentUrl = targetUrl
-            webViewRef?.loadUrl(targetUrl)
-            onTargetConsumed()
         }
     }
 
@@ -140,8 +135,23 @@ fun RouterWebConsoleScreen(
         webViewRef?.loadUrl(url)
     }
 
+    // Automatically reload the login page the moment user grants Local Network permission
+    LaunchedEffect(hasLocalNetworkPermission) {
+        if (hasLocalNetworkPermission && webViewRef != null) {
+            loadUrlClean(currentUrl.ifBlank { loginUrl })
+        }
+    }
+
+    LaunchedEffect(targetUrl) {
+        if (!targetUrl.isNullOrBlank()) {
+            val resolved = if (targetUrl.trimEnd('/') == settings.baseUrl.trimEnd('/')) loginUrl else targetUrl
+            loadUrlClean(resolved)
+            onTargetConsumed()
+        }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
-        // Two-row clean toolbar so full URL (http://192.168.1.1/) is readable on phones
+        // Two-row clean toolbar showing full URL clearly
         Surface(
             tonalElevation = 2.dp,
             color = MaterialTheme.colorScheme.surface,
@@ -168,7 +178,11 @@ fun RouterWebConsoleScreen(
                     }
                     Spacer(modifier = Modifier.weight(1f))
                     IconButton(onClick = {
-                        loadUrlClean(currentUrl.ifBlank { homeUrl })
+                        if (!hasLocalNetworkPermission) {
+                            onRequestLocalNetworkPermission()
+                        } else {
+                            loadUrlClean(currentUrl.ifBlank { loginUrl })
+                        }
                     }) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
@@ -178,7 +192,7 @@ fun RouterWebConsoleScreen(
                     IconButton(
                         onClick = {
                             runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl.ifBlank { homeUrl }))
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl.ifBlank { loginUrl }))
                                 context.startActivity(intent)
                             }
                         }
@@ -228,7 +242,7 @@ fun RouterWebConsoleScreen(
                     )
                 }
 
-                // Quick Jump Chips for NC-WR764TGV
+                // Quick Jump Chips tailored to NC-WR764TGV
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -237,17 +251,17 @@ fun RouterWebConsoleScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     AssistChip(
-                        onClick = { loadUrlClean(homeUrl) },
+                        onClick = { loadUrlClean(loginUrl) },
                         leadingIcon = { Icon(Icons.Rounded.Home, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        label = { Text("الرئيسية /") }
-                    )
-                    AssistChip(
-                        onClick = { loadUrlClean("${settings.baseUrl}/index.htm") },
-                        label = { Text("index.htm") }
+                        label = { Text("تسجيل الدخول") }
                     )
                     AssistChip(
                         onClick = { loadUrlClean("${settings.baseUrl}/index.html") },
                         label = { Text("index.html") }
+                    )
+                    AssistChip(
+                        onClick = { loadUrlClean(rootUrl) },
+                        label = { Text("الرئيسية /") }
                     )
                     AssistChip(
                         onClick = { loadUrlClean("${settings.baseUrl}/wlbasic.asp") },
@@ -274,157 +288,9 @@ fun RouterWebConsoleScreen(
             }
         }
 
-        // Embedded WebView or transparent diagnostic offline screen
+        // Permission Gate for Android 17+ Local Network Access
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    onBindToWifi()
-                    WebView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        val cookieManager = CookieManager.getInstance()
-                        cookieManager.setAcceptCookie(true)
-                        cookieManager.setAcceptThirdPartyCookies(this, true)
-
-                        this.settings.apply {
-                            javaScriptEnabled = true
-                            javaScriptCanOpenWindowsAutomatically = true
-                            domStorageEnabled = true
-                            allowContentAccess = true
-                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                            cacheMode = WebSettings.LOAD_NO_CACHE
-                            builtInZoomControls = true
-                            displayZoomControls = false
-                            useWideViewPort = true
-                            loadWithOverviewMode = true
-                        }
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                loadProgress = newProgress
-                                isLoading = newProgress in 1..99
-                            }
-
-                            override fun onJsAlert(
-                                view: WebView?,
-                                url: String?,
-                                message: String?,
-                                result: JsResult?
-                            ): Boolean {
-                                if (result != null) {
-                                    jsDialog = JsDialogState(message.orEmpty(), isConfirm = false, result = result)
-                                    return true
-                                }
-                                return super.onJsAlert(view, url, message, result)
-                            }
-
-                            override fun onJsConfirm(
-                                view: WebView?,
-                                url: String?,
-                                message: String?,
-                                result: JsResult?
-                            ): Boolean {
-                                if (result != null) {
-                                    jsDialog = JsDialogState(message.orEmpty(), isConfirm = true, result = result)
-                                    return true
-                                }
-                                return super.onJsConfirm(view, url, message, result)
-                            }
-                        }
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                val host = request?.url?.host ?: return false
-                                return host != settings.gatewayIp
-                            }
-
-                            override fun onReceivedHttpAuthRequest(
-                                view: WebView?,
-                                handler: HttpAuthHandler?,
-                                host: String?,
-                                realm: String?
-                            ) {
-                                if (host == settings.gatewayIp && settings.password.isNotBlank()) {
-                                    handler?.proceed(settings.username, settings.password)
-                                } else {
-                                    super.onReceivedHttpAuthRequest(view, handler, host, realm)
-                                }
-                            }
-
-                            override fun onReceivedSslError(
-                                view: WebView?,
-                                handler: SslErrorHandler?,
-                                error: SslError?
-                            ) {
-                                val host = error?.url?.let { Uri.parse(it).host }
-                                if (host == settings.gatewayIp) {
-                                    handler?.proceed()
-                                } else {
-                                    handler?.cancel()
-                                }
-                            }
-
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                isLoading = true
-                                loadError = null
-                                errorDetail = null
-                                url?.let { currentUrl = it }
-                                canGoBack = view?.canGoBack() == true
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                isLoading = false
-                                url?.let { currentUrl = it }
-                                canGoBack = view?.canGoBack() == true
-                            }
-
-                            override fun onReceivedError(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                                error: WebResourceError?
-                            ) {
-                                if (request?.isForMainFrame == true) {
-                                    val desc = error?.description?.toString().orEmpty()
-                                    val code = error?.errorCode ?: 0
-                                    val failedUrl = request.url?.toString().orEmpty()
-
-                                    // Automatically try /index.htm once if root '/' failed
-                                    if (!triedIndexHtm && failedUrl.trimEnd('/') == settings.baseUrl.trimEnd('/')) {
-                                        triedIndexHtm = true
-                                        view?.loadUrl("${settings.baseUrl}/index.htm")
-                                        return
-                                    }
-
-                                    isLoading = false
-                                    loadError = "تعذر فتح لوحة الراوتر على ${settings.gatewayIp}."
-                                    errorDetail = buildString {
-                                        append("السبب: ")
-                                        append(desc.ifBlank { "Error" })
-                                        append(" ($code)")
-                                        if (diagnostics.transportLabel.isNotBlank()) {
-                                            append("\nالشبكة: ${diagnostics.transportLabel}")
-                                        }
-                                        if (diagnostics.localIp.isNotBlank()) {
-                                            append(" • IP الهاتف: ${diagnostics.localIp}")
-                                        }
-                                        if (diagnostics.gatewayIp.isNotBlank()) {
-                                            append("\nالبوابة المكتشفة: ${diagnostics.gatewayIp}")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        loadUrl(homeUrl)
-                        webViewRef = this
-                    }
-                }
-            )
-
-            loadError?.let { errorMessage ->
+            if (!hasLocalNetworkPermission) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -437,67 +303,269 @@ fun RouterWebConsoleScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.WifiOff,
+                            imageVector = Icons.Rounded.LockOpen,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(48.dp)
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(52.dp)
                         )
                         Text(
-                            text = "صفحة الراوتر غير متاحة الآن",
+                            text = "مطلوب إذن الشبكة المحلية",
                             style = MaterialTheme.typography.titleLarge,
                             textAlign = TextAlign.Center
                         )
                         Text(
-                            text = errorMessage,
+                            text = "في أندرويد 17، يجب السماح للتطبيق بالوصول إلى الشبكة المحلية (Local Network) حتى يتمكن من فتح راوتر NuCom على 192.168.1.1.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
                         )
-                        errorDetail?.let { detail ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = detail,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.padding(12.dp)
-                                )
-                            }
-                        }
                         Spacer(modifier = Modifier.height(4.dp))
-                        Button(onClick = {
-                            triedIndexHtm = false
-                            loadUrlClean(homeUrl)
-                        }) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("إعادة المحاولة عبر Wi-Fi")
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        Button(
+                            onClick = onRequestLocalNetworkPermission,
+                            modifier = Modifier.testTag("grant_local_network_button")
                         ) {
-                            OutlinedButton(onClick = { loadUrlClean("http://${settings.gatewayIp}/index.htm") }) {
-                                Text("index.htm")
+                            Icon(Icons.Rounded.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("السماح بالوصول للشبكة المحلية")
+                        }
+                        OutlinedButton(onClick = onOpenAppSettings) {
+                            Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("فتح أذونات التطبيق")
+                        }
+                    }
+                }
+            } else {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        onBindToWifi()
+                        WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            val cookieManager = CookieManager.getInstance()
+                            cookieManager.setAcceptCookie(true)
+                            cookieManager.setAcceptThirdPartyCookies(this, true)
+
+                            this.settings.apply {
+                                javaScriptEnabled = true
+                                javaScriptCanOpenWindowsAutomatically = true
+                                domStorageEnabled = true
+                                allowContentAccess = true
+                                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                cacheMode = WebSettings.LOAD_NO_CACHE
+                                builtInZoomControls = true
+                                displayZoomControls = false
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
                             }
-                            OutlinedButton(onClick = { loadUrlClean("http://${settings.gatewayIp}/index.html") }) {
-                                Text("index.html")
-                            }
-                            OutlinedButton(onClick = { loadUrlClean("https://${settings.gatewayIp}/") }) {
-                                Text("HTTPS")
-                            }
-                            OutlinedButton(onClick = {
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://${settings.gatewayIp}/")))
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                    loadProgress = newProgress
+                                    isLoading = newProgress in 1..99
                                 }
+
+                                override fun onJsAlert(
+                                    view: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    result: JsResult?
+                                ): Boolean {
+                                    if (result != null) {
+                                        jsDialog = JsDialogState(message.orEmpty(), isConfirm = false, result = result)
+                                        return true
+                                    }
+                                    return super.onJsAlert(view, url, message, result)
+                                }
+
+                                override fun onJsConfirm(
+                                    view: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    result: JsResult?
+                                ): Boolean {
+                                    if (result != null) {
+                                        jsDialog = JsDialogState(message.orEmpty(), isConfirm = true, result = result)
+                                        return true
+                                    }
+                                    return super.onJsConfirm(view, url, message, result)
+                                }
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val host = request?.url?.host ?: return false
+                                    return host != settings.gatewayIp
+                                }
+
+                                override fun onReceivedHttpAuthRequest(
+                                    view: WebView?,
+                                    handler: HttpAuthHandler?,
+                                    host: String?,
+                                    realm: String?
+                                ) {
+                                    if (host == settings.gatewayIp && settings.password.isNotBlank()) {
+                                        handler?.proceed(settings.username, settings.password)
+                                    } else {
+                                        super.onReceivedHttpAuthRequest(view, handler, host, realm)
+                                    }
+                                }
+
+                                override fun onReceivedSslError(
+                                    view: WebView?,
+                                    handler: SslErrorHandler?,
+                                    error: SslError?
+                                ) {
+                                    val host = error?.url?.let { Uri.parse(it).host }
+                                    if (host == settings.gatewayIp) {
+                                        handler?.proceed()
+                                    } else {
+                                        handler?.cancel()
+                                    }
+                                }
+
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    isLoading = true
+                                    loadError = null
+                                    errorDetail = null
+                                    url?.let { currentUrl = it }
+                                    canGoBack = view?.canGoBack() == true
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    isLoading = false
+                                    url?.let { currentUrl = it }
+                                    canGoBack = view?.canGoBack() == true
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    if (request?.isForMainFrame == true) {
+                                        val desc = error?.description?.toString().orEmpty()
+                                        val code = error?.errorCode ?: 0
+
+                                        if (desc.contains("LOCAL_NETWORK_PERMISSION", ignoreCase = true)) {
+                                            isLoading = false
+                                            loadError = "مطلوب السماح بإذن الشبكة المحلية (Local Network) من إعدادات التطبيق."
+                                            errorDetail = "السبب: $desc ($code)"
+                                            return
+                                        }
+
+                                        if (!fallbackTried && request.url?.toString() == loginUrl) {
+                                            fallbackTried = true
+                                            view?.loadUrl(rootUrl)
+                                            return
+                                        }
+
+                                        isLoading = false
+                                        loadError = "تعذر فتح لوحة الراوتر على ${settings.gatewayIp}."
+                                        errorDetail = buildString {
+                                            append("السبب: ")
+                                            append(desc.ifBlank { "Error" })
+                                            append(" ($code)")
+                                            if (diagnostics.transportLabel.isNotBlank()) {
+                                                append("\nالشبكة: ${diagnostics.transportLabel}")
+                                            }
+                                            if (diagnostics.localIp.isNotBlank()) {
+                                                append(" • IP الهاتف: ${diagnostics.localIp}")
+                                            }
+                                            if (diagnostics.gatewayIp.isNotBlank()) {
+                                                append("\nالبوابة المكتشفة: ${diagnostics.gatewayIp}")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            loadUrl(loginUrl)
+                            webViewRef = this
+                        }
+                    }
+                )
+
+                loadError?.let { errorMessage ->
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                            .padding(24.dp)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WifiOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(48.dp)
+                            )
+                            Text(
+                                text = "صفحة الراوتر غير متاحة الآن",
+                                style = MaterialTheme.typography.titleLarge,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            errorDetail?.let { detail ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = detail,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Button(onClick = {
+                                fallbackTried = false
+                                loadUrlClean(loginUrl)
                             }) {
-                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Chrome")
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("إعادة المحاولة")
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(onClick = onOpenAppSettings) {
+                                    Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("الأذونات")
+                                }
+                                OutlinedButton(onClick = { loadUrlClean("http://${settings.gatewayIp}/page/login/login.html") }) {
+                                    Text("صفحة الدخول")
+                                }
+                                OutlinedButton(onClick = { loadUrlClean("http://${settings.gatewayIp}/index.html") }) {
+                                    Text("index.html")
+                                }
+                                OutlinedButton(onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://${settings.gatewayIp}/page/login/login.html")))
+                                    }
+                                }) {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Chrome")
+                                }
                             }
                         }
                     }
